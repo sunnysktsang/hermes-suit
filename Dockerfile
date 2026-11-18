@@ -10,16 +10,19 @@
 #   hermes-dashboard — Built-in monitoring dashboard on port 9119
 #   hermes-webui     — Browser chat interface on port 8787
 #
-# Build:  podman build -t hermes-suite:2026.9.24-0.52.492 .
+# Build:  podman build -t hermes-suite:0.23.6-0.52.763 .
 # Run:    podman-compose up -d
 # =============================================================================
 
 # ---------------------------------------------------------------------------
 # Stage 1: Use the official hermes-agent image as the base
-# This already contains: Python 3.13, Node.js, npm, Playwright, agent code,
-# the built-in web dashboard (hermes dashboard), the gateway, uv, and s6-overlay.
+# This already contains the agent code, the built-in web dashboard (hermes
+# dashboard), the gateway, s6-overlay, and a tool store under
+# /opt/hermes/tools (Python 3.14, Node.js, npm, Playwright Chromium, uv,
+# ripgrep, ffmpeg). Only some of those tools are symlinked onto PATH; Stage 4
+# covers the ones that are not.
 # ---------------------------------------------------------------------------
-ARG AGENT_VERSION=v2026.9.24
+ARG AGENT_VERSION=v0.23.6
 ARG ENABLE_WHATSAPP_BRIDGE=false
 
 FROM docker.io/nousresearch/hermes-agent:${AGENT_VERSION}
@@ -46,15 +49,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN echo "hermes ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
 # ---------------------------------------------------------------------------
-# Stage 3: Install Browser tool dependencies for agent
-# npm install + Playwright chromium (needed by browser toolset).
-# Skipped entirely when INSTALL_BROWSER=false (ENABLE_BROWSER=false in
-# versions.env, or ./build.sh --no-browser): the base image ships a
-# preinstalled Chromium under /opt/hermes/.playwright — the skip branch
-# removes it so `-slim` images genuinely exclude local browser binaries
-# (measured on arm64: full 4.44GB -> slim 3.34GB). Edge devices can use a
-# cloud browser backend instead of local Chromium. node_modules is kept —
-# the TUI and dashboard need it.
+# Stage 3: Browser payload for the agent
+# The base stages the pinned browser; this stage only decides whether to keep
+# it. Skipped entirely when INSTALL_BROWSER=false (ENABLE_BROWSER=false in
+# versions.env, or ./build.sh --no-browser). The base ships its Chromium
+# inside the tool store as /opt/hermes/tools/chromium-<rev> (chromium-1254 at
+# agent v0.23.6; the resolved binary is chrome-linux64/chrome, recorded in
+# /etc/hermes/chromium-executable-path). The directory name is build-numbered,
+# so the slim branch strips it with a glob — a literal path would stop matching
+# at the next Chromium revision and leave the base's ~600MB full Chrome inside a
+# "slim" image. The full variant keeps that browser: at this agent the base's pm
+# stages it and the agent resolves it from the record, so no Playwright install
+# happens here (see the ARG block below).
 # WhatsApp bridge is removed by default (ENABLE_WHATSAPP_BRIDGE=false).
 # Set --build-arg ENABLE_WHATSAPP_BRIDGE=true or use --whatsapp flag in
 # build.sh to include it.
@@ -65,13 +71,19 @@ RUN echo "hermes ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 # disables the toggles (that is how the --whatsapp flag used to be a no-op).
 ARG INSTALL_BROWSER=true
 ARG ENABLE_WHATSAPP_BRIDGE=false
-RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
-        cd /opt/hermes && \
-        npm install --prefer-offline --no-audit && \
-        npx playwright install --with-deps chromium --only-shell && \
-        npm cache clean --force; \
-    else \
-        rm -rf /opt/hermes/.playwright; \
+# Browser payload at agent v0.23.6: the base's pm stages pinned full Chromium
+# into /opt/hermes/tools at build time and bakes the resolved binary path into
+# /etc/hermes/chromium-executable-path, which hermes_cli/browser_runtime.py
+# reads. Upstream's own Dockerfile states "no separate Playwright install", and
+# the repo's preinstall guard now rejects a bare `npm install` in /opt/hermes
+# because it demands its pinned pnpm. The v0.22.5 recipe (npm install plus
+# `playwright install --with-deps chromium --only-shell`) therefore no longer
+# applies: the full variant keeps the base's browser, and only the slim variant
+# strips it. That old recipe also apt-installed Chromium's shared libraries as a
+# side effect; the base declares them itself now, so dropping it loses none
+# (verified: the baked binary reports its version inside this base).
+RUN if [ "$INSTALL_BROWSER" != "true" ]; then \
+        rm -rf /opt/hermes/.playwright /opt/hermes/tools/chromium* /opt/hermes/tools/ffmpeg-*; \
     fi && \
     if [ "$ENABLE_WHATSAPP_BRIDGE" != "true" ]; then rm -rf /opt/hermes/scripts/whatsapp-bridge; fi && \
     rm -rf /var/lib/apt/lists/*
@@ -79,12 +91,29 @@ RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
 # ---------------------------------------------------------------------------
 # Stage 4: Install supervisord via uv (not available in Debian Trixie apt)
 # We install it into a dedicated venv at /opt/supervisor.
-# --python /usr/bin/python3: the agent v2026.9.24 base ships
-# /opt/hermes/.python-version ("3.11"), which makes uv use its own managed
-# CPython under /root/.local (mode 700) — the runtime user cannot execute
-# it ("bad interpreter: Permission denied"). Pin to the system interpreter,
-# matching the base image's own prebuilt /opt/hermes/.venv (python3.13).
+# Agent v0.23.6 still ships uv OFF-PATH, under
+# /opt/hermes/tools/uv-<ver>-<arch>/ (uv-0.13.5-linux-<arch> at this tag);
+# /usr/local/bin symlinks only node, npm, npx, ffmpeg, rg and python3.
+# Symlink uv in so Stages 4-5 can call it bare on every arch; the glob fails
+# the build loudly if upstream moves it again.
+# --python /usr/bin/python3 (system 3.13.5 at v0.23.6): two reasons.
+# 1) The agent base ships /opt/hermes/.python-version ("3.14"), which makes a
+#    bare 'uv venv' provision a managed CPython under /root/.local (mode 700);
+#    the runtime user cannot execute that ("bad interpreter: Permission
+#    denied"). Passing --python explicitly takes the file out of the decision.
+# 2) The 3.14-conditional pair is still unsatisfiable at v0.23.6. Resolving
+#    'uv pip install -e /opt/hermes[all,...,fal,documents]' on 3.14.9 fails:
+#    "browser-harness>=0.1.13 depends on pillow==12.3.0 and hermes-agent
+#    depends on browser-harness==0.1.13 ... incompatible" with hermes-agent's
+#    pillow==13.0.0 (measured in the v0.23.6 image build, 2026-11-19). On
+#    3.13.5 the browser-harness marker does not apply and the same extras
+#    list resolves. NOTE: 'uv pip install --dry-run' reported this same
+#    combination as resolvable on 3.14.9 — only the real install rejects it,
+#    so dry-run must not be the deciding probe here.
+# 3.13.5 is inside the agent's requires-python (>=3.11,<3.15).
 # ---------------------------------------------------------------------------
+RUN ln -sf /opt/hermes/tools/uv-*/uv /usr/local/bin/uv && \
+    uv --version
 RUN uv venv --python /usr/bin/python3 /opt/supervisor && \
     uv pip install --python /opt/supervisor/bin/python3 supervisor && \
     ln -sf /opt/supervisor/bin/supervisord /usr/local/bin/supervisord && \
@@ -100,20 +129,20 @@ RUN mkdir -p /var/log/supervisor /var/run/supervisor && \
 # The webui needs the agent's Python deps to import agent modules.
 # We install with the same extras the base image bakes into /opt/hermes/.venv
 # (all, messaging, otlp, anthropic, bedrock, azure-identity, matrix,
-# google-chat) so the webui's in-process agent has working memory and
-# provider backends (#16). hindsight is no longer an image extra upstream —
-# it is a catalog plugin whose deps lazy-install at plugin-install time
-# into the durable /opt/data volume (#38128).
+# google-chat, fal, documents) so the webui's in-process agent has working
+# memory and provider backends (#16). hindsight is no longer an image extra
+# upstream — it is a catalog plugin whose deps lazy-install at plugin-install
+# time into the durable /opt/data volume (#38128).
 #
 # PIN to a specific tag for reproducible builds — never use 'master'.
 # ---------------------------------------------------------------------------
-ARG HERMES_WEBUI_VERSION=v0.52.492
+ARG HERMES_WEBUI_VERSION=v0.52.763
 RUN cd /opt && \
     git clone --depth 1 --branch ${HERMES_WEBUI_VERSION} \
         https://github.com/nesquena/hermes-webui.git hermes-webui && \
     uv venv --python /usr/bin/python3 /opt/hermes-webui/venv && \
     uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir -r /opt/hermes-webui/requirements.txt && \
-    uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir -e "/opt/hermes[all,messaging,otlp,anthropic,bedrock,azure-identity,matrix,google-chat]" && \
+    uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir -e "/opt/hermes[all,messaging,otlp,anthropic,bedrock,azure-identity,matrix,matrix-e2ee,google-chat,fal,documents]" && \
     rm -rf /opt/hermes-webui/.git
 
 # Bake version tag into the webui
@@ -174,9 +203,9 @@ RUN sed -i 's/auto = _auto_sso_response(request)/auto = None  # disabled: BasicA
 # Stage 7: Environment, labels, and runtime config
 # ---------------------------------------------------------------------------
 # Re-declare ARGs after FROM so they are available in LABEL
-ARG AGENT_VERSION=v2026.9.24
+ARG AGENT_VERSION=v0.23.6
 ARG ENABLE_WHATSAPP_BRIDGE=false
-ARG HERMES_WEBUI_VERSION=v0.52.492
+ARG HERMES_WEBUI_VERSION=v0.52.763
 
 LABEL org.opencontainers.image.title="Hermes Suite" \
       org.opencontainers.image.description="All-in-one: hermes-agent + hermes-webui + hermes-dashboard" \
@@ -188,7 +217,7 @@ LABEL org.opencontainers.image.title="Hermes Suite" \
 ENV PATH="/opt/hermes/.venv/bin:/opt/hermes-webui/venv/bin:$PATH"
 ENV HERMES_HOME=/opt/data
 ENV HERMES_DATA_DIR=/opt/data
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/.playwright
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/tools
 
 # hermes-agent web dist (built into the base image)
 ENV HERMES_WEB_DIST=/opt/hermes/hermes_cli/web_dist
