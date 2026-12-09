@@ -66,7 +66,7 @@ If you prefer not to build manually, use our pre-verified image tags from
 [Docker Hub](https://hub.docker.com/r/ascensionoid/hermes-suite):
 
 ```bash
-podman pull ascensionoid/hermes-suite:2026.9.24-0.52.492
+podman pull ascensionoid/hermes-suite:0.23.6-0.52.763
 ```
 
 ### Release notifications
@@ -76,7 +76,7 @@ most once per 30 minutes; once per browser tab session). When a new release
 is published it shows the new version and the matching pinned image tag to
 pull, for example:
 
-    docker pull ascensionoid/hermes-suite:2026.9.24-0.52.492
+    docker pull ascensionoid/hermes-suite:0.23.6-0.52.763
 
 ### Manual Build with Specific Versions
 
@@ -84,9 +84,9 @@ If you need a specific combination, pass the versions as build arguments:
 
 ```bash
 podman build \
-  --build-arg AGENT_VERSION=v2026.9.24 \
-  --build-arg HERMES_WEBUI_VERSION=v0.52.492 \
-  -t hermes-suite:2026.9.24-0.52.492 .
+  --build-arg AGENT_VERSION=v0.23.6 \
+  --build-arg HERMES_WEBUI_VERSION=v0.52.763 \
+  -t hermes-suite:0.23.6-0.52.763 .
 ```
 
 Or use the build helper (reads from `versions.env`):
@@ -102,7 +102,7 @@ Or use the build helper (reads from `versions.env`):
 ./build.sh --docker-nolog
 
 # Override defaults:
-# ./build.sh --agent v2026.9.24 --webui v0.52.492
+# ./build.sh --agent v0.23.6 --webui v0.52.763
 ```
 
 > **Docker compatibility:** Docker CE is auto-detected at container startup via /proc/1/cgroup.
@@ -116,6 +116,7 @@ Every release is an explicitly tested pair of Agent + WebUI on both amd64 and ar
 
 | Suite Tag | Agent Version | WebUI Version | Tested |
 |-----------|---------------|---------------|--------|
+| `0.23.6-0.52.763` | v0.23.6 | v0.52.763 | amd64 + arm64 |
 | `2026.9.24-0.52.492` | v2026.9.24 | v0.52.492 | amd64 + arm64 |
 | `2026.9.24-0.52.458` | v2026.9.24 | v0.52.458 | amd64 + arm64 |
 | `2026.7.20-0.52.113` | v2026.7.20 | v0.52.113 | amd64 + arm64 |
@@ -124,11 +125,13 @@ Every release is an explicitly tested pair of Agent + WebUI on both amd64 and ar
 
 ### Version Tag Format
 
-Suite tags follow the pattern `{agent_date}-{webui_semver}`:
-- **Agent**: date-based version from `nousresearch/hermes-agent` (e.g. `v2026.7.20`)
-- **WebUI**: semantic version from `nesquena/hermes-webui` (e.g. `v0.52.113`)
+Suite tags follow the pattern `{agent_semver}-{webui_semver}`:
+- **Agent**: semantic version from `nousresearch/hermes-agent` (e.g. `v0.23.6`)
+- **WebUI**: semantic version from `nesquena/hermes-webui` (e.g. `v0.52.763`)
 
-The pinned pair for each release is declared in `versions.env`.
+Agent releases before October 2026 used date-based tags (e.g. `v2026.9.24`);
+suite tags from that era keep the `{agent_date}-{webui_semver}` form and remain
+pullable unchanged. The pinned pair for each release is declared in `versions.env`.
 
 ## Quick Start
 
@@ -150,9 +153,9 @@ Or manually with pinned versions:
 
 ```bash
 podman build \
-  --build-arg AGENT_VERSION=v2026.9.24 \
-  --build-arg HERMES_WEBUI_VERSION=v0.52.492 \
-  -t ascensionoid/hermes-suite:2026.9.24-0.52.492 .
+  --build-arg AGENT_VERSION=v0.23.6 \
+  --build-arg HERMES_WEBUI_VERSION=v0.52.763 \
+  -t ascensionoid/hermes-suite:0.23.6-0.52.763 .
 ```
 
 ### 3. Create the network (if not already existing)
@@ -259,8 +262,8 @@ podman exec hermes-suite supervisorctl status
 Edit `versions.env` to change the pinned versions and runtime settings:
 
 ```env
-AGENT_VERSION=v2026.9.24
-WEBUI_VERSION=v0.52.492
+AGENT_VERSION=v0.23.6
+WEBUI_VERSION=v0.52.763
 
 # Runtime selector: auto (default), podman, docker, docker-nolog
 CONTAINER_RUNTIME=auto

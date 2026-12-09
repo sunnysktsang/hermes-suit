@@ -62,13 +62,32 @@ FALLBACK = '''
 anchor_const = "_PROTECTED_ENV_KEYS = frozenset({\n    'HERMES_WEBUI_ISOLATED_PROFILE',"
 assert src.count(anchor_const) == 1, 'protected-keys anchor not found or ambiguous'
 
-# Insert the allowlist block AFTER the closing of _PROTECTED_ENV_KEYS
-close_anchor = "    'HERMES_WEBUI_MAX_SESSION_RESOLVE',\n})"
-assert src.count(close_anchor) == 1, 'protected-keys close anchor not found or ambiguous'
+# Insert the allowlist block AFTER the closing of _PROTECTED_ENV_KEYS.
+# The set's last key moves as upstream extends it ('MAX_SESSION_RESOLVE' through
+# v0.52.679, 'HERMES_MANAGED_DIR' from v0.52.763), so accept either anchor and
+# require EXACTLY ONE to match — two matches would mean an ambiguous insertion
+# point, not a successful one.
+close_variants = (
+    "    'HERMES_WEBUI_MAX_SESSION_RESOLVE',\n})",
+    "    'HERMES_MANAGED_DIR',\n})",
+)
+close_counts = [src.count(v) for v in close_variants]
+assert sum(close_counts) == 1, f'protected-keys close anchor not found or ambiguous ({close_counts})'
+close_anchor = close_variants[close_counts.index(1)]
 src = src.replace(close_anchor, close_anchor + '\n' + ALLOWLIST, 1)
 
-anchor_ret = 'logger.debug("Failed to read runtime env from %s", env_path)\n\n    return env'
-assert src.count(anchor_ret) == 1, 'return anchor not found or ambiguous'
+anchor_ret_blank = 'logger.debug("Failed to read runtime env from %s", env_path)\n\n    return env'
+anchor_ret_tight = 'logger.debug("Failed to read runtime env from %s", env_path)\n    return env'
+# The blank line between the debug call and 'return env' is upstream-cosmetic
+# and drifted at webui v0.52.679 (removed). Accept either spacing, but demand
+# that EXACTLY ONE variant matches: two matches would mean the anchor is
+# ambiguous and the insertion point is no longer determinate.
+n_blank = src.count(anchor_ret_blank)
+n_tight = src.count(anchor_ret_tight)
+assert n_blank + n_tight == 1, (
+    f'return anchor not found or ambiguous (blank={n_blank}, tight={n_tight})'
+)
+anchor_ret = anchor_ret_blank if n_blank == 1 else anchor_ret_tight
 src = src.replace(anchor_ret,
                   'logger.debug("Failed to read runtime env from %s", env_path)\n'
                   + FALLBACK + '\n    return env', 1)
