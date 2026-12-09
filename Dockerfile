@@ -96,7 +96,8 @@ RUN if [ "$INSTALL_BROWSER" != "true" ]; then \
 # /usr/local/bin symlinks only node, npm, npx, ffmpeg, rg and python3.
 # Symlink uv in so Stages 4-5 can call it bare on every arch; the glob fails
 # the build loudly if upstream moves it again.
-# --python /usr/bin/python3 (system 3.13.5 at v0.23.6): two reasons.
+# --python /usr/bin/python3 (system 3.13.5 at v0.23.6) for the SUPERVISOR
+# venv. Two reasons:
 # 1) The agent base ships /opt/hermes/.python-version ("3.14"), which makes a
 #    bare 'uv venv' provision a managed CPython under /root/.local (mode 700);
 #    the runtime user cannot execute that ("bad interpreter: Permission
@@ -110,6 +111,8 @@ RUN if [ "$INSTALL_BROWSER" != "true" ]; then \
 #    list resolves. NOTE: 'uv pip install --dry-run' reported this same
 #    combination as resolvable on 3.14.9 — only the real install rejects it,
 #    so dry-run must not be the deciding probe here.
+#    The webui venv does NOT re-resolve the extras (Stage 5): it reuses the
+#    base image's already-solved pin set, on the base's own interpreter.
 # 3.13.5 is inside the agent's requires-python (>=3.11,<3.15).
 # ---------------------------------------------------------------------------
 RUN ln -sf /opt/hermes/tools/uv-*/uv /usr/local/bin/uv && \
@@ -127,10 +130,27 @@ RUN mkdir -p /var/log/supervisor /var/run/supervisor && \
 # The webui is a Python web server (server.py). We clone it from GitHub
 # and set up its own venv using uv (avoids python3-venv package requirement).
 # The webui needs the agent's Python deps to import agent modules.
-# We install with the same extras the base image bakes into /opt/hermes/.venv
-# (all, messaging, otlp, anthropic, bedrock, azure-identity, matrix,
-# google-chat, fal, documents) so the webui's in-process agent has working
-# memory and provider backends (#16). hindsight is no longer an image extra
+#
+# INTERPRETER: the venv runs on the base image's agent interpreter
+# (/usr/local/bin/python3, 3.14.9 at v0.23.6), NOT the system 3.13.5.
+# At v0.23.6 every one of the agent's 50 core dependencies in pyproject.toml
+# carries the marker "; python_version >= '3.14'". A 3.13 venv therefore
+# installs NONE of them: no python-dotenv, openai, rich, jinja2, psutil,
+# packaging, prompt_toolkit, tqdm, ... The editable install still "succeeds"
+# (the optional extras are not marker-gated), the image boots, and every
+# session then dies with "AIAgent not available -- check that hermes-agent
+# is on sys.path" (run_agent.py -> hermes_cli.env_loader -> import dotenv).
+# Observed on the 0.23.6-0.52.763 build: 32 package names present in the
+# previous production image were missing from the webui venv.
+#
+# PINS: we do not re-resolve the extras list here. Resolving
+# '-e /opt/hermes[all,...,fal,documents]' on 3.14.9 fails outright
+# (browser-harness wants pillow==12.3.0 vs the agent's pillow==13.0.0, see
+# Stage 4 note 2). Instead the venv is seeded with the base image's own
+# already-solved set, read straight from /opt/hermes/.venv, then linked to
+# the agent source with --no-deps. Same packages, same versions, same
+# interpreter as the agent the gateway runs on, so the in-process agent and
+# the gateway can never drift. hindsight is no longer an image extra
 # upstream — it is a catalog plugin whose deps lazy-install at plugin-install
 # time into the durable /opt/data volume (#38128).
 #
@@ -140,10 +160,20 @@ ARG HERMES_WEBUI_VERSION=v0.52.763
 RUN cd /opt && \
     git clone --depth 1 --branch ${HERMES_WEBUI_VERSION} \
         https://github.com/nesquena/hermes-webui.git hermes-webui && \
-    uv venv --python /usr/bin/python3 /opt/hermes-webui/venv && \
+    uv venv --python /usr/local/bin/python3 /opt/hermes-webui/venv && \
+    uv pip freeze --python /opt/hermes/.venv/bin/python3 > /tmp/agent-pins.txt && \
+    test "$(grep -c '==' /tmp/agent-pins.txt)" -ge 100 || \
+        { echo "ERROR: base agent venv freeze is implausibly small"; exit 1; } && \
+    uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir \
+        --no-deps -r /tmp/agent-pins.txt && \
     uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir -r /opt/hermes-webui/requirements.txt && \
-    uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir -e "/opt/hermes[all,messaging,otlp,anthropic,bedrock,azure-identity,matrix,matrix-e2ee,google-chat,fal,documents]" && \
-    rm -rf /opt/hermes-webui/.git
+    uv pip install --python /opt/hermes-webui/venv/bin/python3 --no-cache-dir --no-deps -e /opt/hermes && \
+    rm -rf /opt/hermes-webui/.git /tmp/agent-pins.txt && \
+    cd /opt/hermes-webui && \
+    /opt/hermes-webui/venv/bin/python -c \
+        "from run_agent import AIAgent; print('AIAgent:', AIAgent.__module__)" && \
+    /opt/hermes-webui/venv/bin/python -c "import api.streaming" && \
+    echo "webui venv imports the agent: ok"
 
 # Bake version tag into the webui
 RUN echo "__version__ = '${HERMES_WEBUI_VERSION}'" > /opt/hermes-webui/api/_version.py
